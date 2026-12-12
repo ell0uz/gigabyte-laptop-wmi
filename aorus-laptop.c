@@ -82,6 +82,7 @@ struct gigabyte_laptop_wmi {
 
 	int fan_mode;
 	int fan_custom_speed;
+	int gpu_fan_custom_speed;
 	int charge_mode;
 	int charge_limit;
 	int gpu_boost;
@@ -198,7 +199,7 @@ static u16 convert_fan_rpm(int val)
 static umode_t gigabyte_laptop_hwmon_is_visible(const void *data, enum hwmon_sensor_types type,
 					u32 attr, int channel)
 {
-	struct gigabyte_laptop_wmi *gigabyte = platform_get_drvdata(platform_device);
+	const struct gigabyte_laptop_wmi *gigabyte = data;
 	switch (type) {
 		case hwmon_temp:
 			switch (attr) {
@@ -233,10 +234,13 @@ static umode_t gigabyte_laptop_hwmon_is_visible(const void *data, enum hwmon_sen
 			switch (attr) {
 				case hwmon_pwm_input:
 				case hwmon_pwm_enable:
+					if (channel == 1 && !gigabyte->dual_fan_speed_enabled && !gigabyte->is_aorus_17x_vf)
+						return 0;
 					return 0644;
 				default:
 					break;
 			}
+			break;
 		default:
 			break;
 	}
@@ -246,8 +250,8 @@ static umode_t gigabyte_laptop_hwmon_is_visible(const void *data, enum hwmon_sen
 static int gigabyte_laptop_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
 					u32 attr, int channel, long *val)
 {
-	int ret, output;
-	u8 result;
+	int ret = 0, output = 0;
+	u8 result = 0;
 	u8 fan_channels[] = { FAN_CPU_RPM, FAN_GPU_RPM, FAN_THREE_RPM, FAN_FOUR_RPM };
 	u8 fan_pwm_channels[] = { FAN_PWM, GPU_FAN_DUTY };
 
@@ -259,31 +263,32 @@ static int gigabyte_laptop_hwmon_read(struct device *dev, enum hwmon_sensor_type
 				case 0:
 					ret = gigabyte_laptop_get_devstate(TEMP_CPU, &output);
 					if (ret)
-						break;
+						return ret < -1 ? ret : -EIO;
 					*val = output * 1000;
 					break;
 				case 1:
 					ret = gigabyte_laptop_get_devstate(TEMP_GPU, &output);
 					if (ret)
-						break;
+						return ret < -1 ? ret : -EIO;
 					*val = output * 1000;
 					break;
 				case 2:
 					// Motherboard temp cannot be read through WMI
 					ret = ec_read(0x62, &result);
 					if (ret)
-						break;
+						return ret < 0 ? ret : -EIO;
 					*val = result * 1000;
 					break;
 				default:
-					*val = 0;
-					break;
+					return -EOPNOTSUPP;
 			}
 			break;
 		case hwmon_fan:
+			if (channel < 0 || (size_t)channel >= ARRAY_SIZE(fan_channels))
+				return -EOPNOTSUPP;
 			ret = gigabyte_laptop_get_devstate(fan_channels[channel], &output);
 			if (ret)
-				break;
+				return ret < -1 ? ret : -EIO;
 			// Gigabyte Gaming laptops store fan RPM in little-endian
 			if (!strcmp(dmi_get_system_info(DMI_PRODUCT_FAMILY),"GIGABYTE GAMING") ||
 				!strcmp(dmi_get_system_info(DMI_PRODUCT_FAMILY),"GIGABYTE AERO"))
@@ -297,13 +302,20 @@ static int gigabyte_laptop_hwmon_read(struct device *dev, enum hwmon_sensor_type
 					if (channel == 1 && gigabyte->is_aorus_17x_vf) {
 						ret = ec_read(0xB4, &result);
 						if (ret)
-							break;
-						*val = (result * 255) / 229;
+							return ret < 0 ? ret : -EIO;
+						*val = DIV_ROUND_CLOSEST(result * 255, 229);
+					} else if (channel == 1 && !gigabyte->dual_fan_speed_enabled) {
+						ret = gigabyte_laptop_get_devstate(FAN_PWM, &output);
+						if (ret)
+							return ret < -1 ? ret : -EIO;
+						*val = DIV_ROUND_CLOSEST(output * 255, 229);
 					} else {
+						if (channel < 0 || (size_t)channel >= ARRAY_SIZE(fan_pwm_channels))
+							return -EOPNOTSUPP;
 						ret = gigabyte_laptop_get_devstate(fan_pwm_channels[channel], &output);
 						if (ret)
-							break;
-						*val = (output * 255) / 229;
+							return ret < -1 ? ret : -EIO;
+						*val = DIV_ROUND_CLOSEST(output * 255, 229);
 					}
 					break;
 				case hwmon_pwm_enable:
@@ -315,10 +327,11 @@ static int gigabyte_laptop_hwmon_read(struct device *dev, enum hwmon_sensor_type
 						*val = AORUS_FAN_CTRL_AUTO;
 					break;
 				default:
-					break;
+					return -EOPNOTSUPP;
 			}
-		default:
 			break;
+		default:
+			return -EOPNOTSUPP;
 	}
 	return 0;
 }
@@ -344,38 +357,51 @@ static int gigabyte_laptop_hwmon_write(struct device *dev, enum hwmon_sensor_typ
 			if (gigabyte->fan_mode != 5) {
 				ret = set_fan_mode(gigabyte, fan_modes[5]);
 				if (ret)
-					return ret;
+					return ret < -1 ? ret : -EIO;
 				gigabyte->fan_mode = 5;
 			}
 
 			// Scale standard hwmon 0-255 range to EC 0-229 range
-			speed = (val * 229) / 255;
+			speed = DIV_ROUND_CLOSEST(val * 229, 255);
 
-			if (channel == 1 && gigabyte->dual_fan_speed_enabled && !gigabyte->is_aorus_17x_vf)
-        		ret = gigabyte_laptop_set_devstate(GPU_FAN_DUTY, speed, &output);
-			else
-        		ret = gigabyte_laptop_set_devstate(FAN_CUSTOM_SPEED, speed, &output);
-			if (ret)
-				return ret;
-
-			gigabyte->fan_custom_speed = speed;
+			if (channel == 1 && gigabyte->dual_fan_speed_enabled && !gigabyte->is_aorus_17x_vf) {
+				ret = gigabyte_laptop_set_devstate(GPU_FAN_DUTY, speed, &output);
+				if (ret)
+					return ret < -1 ? ret : -EIO;
+				gigabyte->gpu_fan_custom_speed = speed;
+			} else {
+				ret = gigabyte_laptop_set_devstate(FAN_CUSTOM_SPEED, speed, &output);
+				if (ret)
+					return ret < -1 ? ret : -EIO;
+				gigabyte->fan_custom_speed = speed;
+			}
 			return 0;
 
 		case hwmon_pwm_enable:
 			switch (val) {
 				case AORUS_FAN_CTRL_FULL: // 0 = full speed (auto-max mode 4)
+					gigabyte->fan_custom_speed = 229;
 					if (gigabyte->fan_mode != 4) {
 						ret = set_fan_mode(gigabyte, fan_modes[4]);
 						if (ret)
-							return ret;
+							return ret < -1 ? ret : -EIO;
 						gigabyte->fan_mode = 4;
+					}
+					ret = gigabyte_laptop_set_devstate(FAN_CUSTOM_SPEED, 229, &output);
+					if (ret)
+						return ret < -1 ? ret : -EIO;
+					if (gigabyte->dual_fan_speed_enabled && !gigabyte->is_aorus_17x_vf) {
+						ret = gigabyte_laptop_set_devstate(GPU_FAN_DUTY, 229, &output);
+						if (ret)
+							return ret < -1 ? ret : -EIO;
+						gigabyte->gpu_fan_custom_speed = 229;
 					}
 					return 0;
 				case AORUS_FAN_CTRL_MANUAL: // 1 = manual PWM control (fixed mode 5)
 					if (gigabyte->fan_mode != 5) {
 						ret = set_fan_mode(gigabyte, fan_modes[5]);
 						if (ret)
-							return ret;
+							return ret < -1 ? ret : -EIO;
 						gigabyte->fan_mode = 5;
 					}
 					return 0;
@@ -383,7 +409,7 @@ static int gigabyte_laptop_hwmon_write(struct device *dev, enum hwmon_sensor_typ
 					if (gigabyte->fan_mode != 0) {
 						ret = set_fan_mode(gigabyte, fan_modes[0]);
 						if (ret)
-							return ret;
+							return ret < -1 ? ret : -EIO;
 						gigabyte->fan_mode = 0;
 					}
 					return 0;
@@ -554,7 +580,7 @@ static ssize_t fan_mode_store(struct device *dev, struct device_attribute *attr,
 	ret = kstrtouint(buf, 0, &fan_mode);
 	if (ret) {
 		pr_err("kstrtouint failed\n");
-		return count;
+		return ret;
 	}
 
 	gigabyte = dev_get_drvdata(dev);
@@ -610,6 +636,7 @@ static ssize_t fan_custom_speed_store(struct device *dev, struct device_attribut
 		ret = gigabyte_laptop_set_devstate(GPU_FAN_DUTY, speed, &output);
 		if (ret)
 			return ret;
+		gigabyte->gpu_fan_custom_speed = speed;
 	}
 	gigabyte->fan_custom_speed = speed;
 	return count;
@@ -1035,7 +1062,12 @@ static int find_str(const char *dmi_name, const char *dmi_sub) {
 }
 
 static int check_sku(const char *dmi_sku, const char *end) {
-	u8 length = strlen(dmi_sku);
+	size_t length;
+
+	if (!dmi_sku || !*dmi_sku)
+		return -1;
+
+	length = strlen(dmi_sku);
 
 	char last_char = dmi_sku[length - 1];
 	if (last_char == end[0]) {
@@ -1099,7 +1131,7 @@ obtain_fan_mode:
 		// Auto-maximum mode can't be read through WMI, so read EC register containing it
 		ret = ec_read(0xD, &result);
 		if (ret)
-			return AE_ERROR;
+			return ret;
 		output = (result >> 7) & 0x1;
 		if (output) {
 			gigabyte->fan_mode = 4;
@@ -1140,6 +1172,12 @@ obtain_custom_fan_speed:
 			pr_info("Dual fan speed control required\n");
 			gigabyte->dual_fan_speed_enabled = 1;
 		}
+	}
+
+	gigabyte->gpu_fan_custom_speed = gigabyte->fan_custom_speed;
+	if (gigabyte->dual_fan_speed_enabled && !gigabyte->is_aorus_17x_vf) {
+		if (!gigabyte_laptop_get_devstate(GPU_FAN_DUTY, &output) && output >= 0 && output <= 229)
+			gigabyte->gpu_fan_custom_speed = output;
 	}
 
 	ret = gigabyte_laptop_get_devstate(CHARGING_MODE, &output);
@@ -1298,24 +1336,23 @@ static int __init gigabyte_laptop_init(void)
 
 	gigabyte_laptop_hwmon_preinit(&gigabyte->pdev->dev);
 
+	result = gigabyte_laptop_probe(&gigabyte->pdev->dev);
+	if (result) {
+		pr_err("Probe failed\n");
+		goto fail_probe;
+	}
+
 	gigabyte->hwmon_dev = hwmon_device_register_with_info(&gigabyte->pdev->dev,
 			GIGABYTE_LAPTOP_FILE, gigabyte, &gigabyte_laptop_chip_info, NULL);
 	if (IS_ERR(gigabyte->hwmon_dev)) {
 		result = PTR_ERR(gigabyte->hwmon_dev);
 		pr_err("hwmon registration failed with %d\n", result);
-		goto fail_sysfs;
-	}
-
-	result = gigabyte_laptop_probe(&gigabyte->pdev->dev);
-	if (result) {
-		pr_err("Probe failed\n");
 		goto fail_probe;
 	}
 	pr_info("AORUS WMI kernel driver started\n");
 	return 0;
 
 fail_probe:
-	hwmon_device_unregister(gigabyte->hwmon_dev);
 	sysfs_remove_group(&gigabyte->pdev->dev.kobj, &gigabyte_laptop_attr_group);
 fail_sysfs:
 	platform_device_del(gigabyte->pdev);
