@@ -99,8 +99,9 @@ struct gigabyte_laptop_wmi {
 };
 
 enum fan_ctrl {
-	AORUS_FAN_CTRL_AUTO = 1,
-	AORUS_FAN_CTRL_MANUAL = 2
+	AORUS_FAN_CTRL_FULL = 0,
+	AORUS_FAN_CTRL_MANUAL = 1,
+	AORUS_FAN_CTRL_AUTO = 2
 };
 
 static struct platform_device *platform_device;
@@ -231,9 +232,8 @@ static umode_t gigabyte_laptop_hwmon_is_visible(const void *data, enum hwmon_sen
 		case hwmon_pwm:
 			switch (attr) {
 				case hwmon_pwm_input:
-					return 0444;
 				case hwmon_pwm_enable:
-					return 0444;
+					return 0644;
 				default:
 					break;
 			}
@@ -298,19 +298,21 @@ static int gigabyte_laptop_hwmon_read(struct device *dev, enum hwmon_sensor_type
 						ret = ec_read(0xB4, &result);
 						if (ret)
 							break;
-						*val = result;
+						*val = (result * 255) / 229;
 					} else {
 						ret = gigabyte_laptop_get_devstate(fan_pwm_channels[channel], &output);
 						if (ret)
 							break;
-						*val = output;
+						*val = (output * 255) / 229;
 					}
 					break;
 				case hwmon_pwm_enable:
-					if (gigabyte->fan_mode < 3) // normal, gaming, silent
-						*val = AORUS_FAN_CTRL_AUTO;
-					else // custom mode
+					if (gigabyte->fan_mode == 4) // auto-maximum (full speed)
+						*val = AORUS_FAN_CTRL_FULL;
+					else if (gigabyte->fan_mode == 3 || gigabyte->fan_mode == 5) // custom / fixed manual
 						*val = AORUS_FAN_CTRL_MANUAL;
+					else // normal, silent, gaming
+						*val = AORUS_FAN_CTRL_AUTO;
 					break;
 				default:
 					break;
@@ -319,6 +321,78 @@ static int gigabyte_laptop_hwmon_read(struct device *dev, enum hwmon_sensor_type
 			break;
 	}
 	return 0;
+}
+
+static int set_fan_mode(struct gigabyte_laptop_wmi *gigabyte, u32 fan_mode);
+
+static int gigabyte_laptop_hwmon_write(struct device *dev, enum hwmon_sensor_types type,
+					 u32 attr, int channel, long val)
+{
+	int ret, output;
+	u8 speed;
+	struct gigabyte_laptop_wmi *gigabyte = dev_get_drvdata(dev);
+
+	if (type != hwmon_pwm)
+		return -EOPNOTSUPP;
+
+	switch (attr) {
+		case hwmon_pwm_input:
+			if (val < 0 || val > 255)
+				return -EINVAL;
+
+			// Ensure fixed manual fan mode (5) is active before setting duty
+			if (gigabyte->fan_mode != 5) {
+				ret = set_fan_mode(gigabyte, fan_modes[5]);
+				if (ret)
+					return ret;
+				gigabyte->fan_mode = 5;
+			}
+
+			// Scale standard hwmon 0-255 range to EC 0-229 range
+			speed = (val * 229) / 255;
+
+			if (channel == 1 && gigabyte->dual_fan_speed_enabled && !gigabyte->is_aorus_17x_vf)
+        		ret = gigabyte_laptop_set_devstate(GPU_FAN_DUTY, speed, &output);
+			else
+        		ret = gigabyte_laptop_set_devstate(FAN_CUSTOM_SPEED, speed, &output);
+			if (ret)
+				return ret;
+
+			gigabyte->fan_custom_speed = speed;
+			return 0;
+
+		case hwmon_pwm_enable:
+			switch (val) {
+				case AORUS_FAN_CTRL_FULL: // 0 = full speed (auto-max mode 4)
+					if (gigabyte->fan_mode != 4) {
+						ret = set_fan_mode(gigabyte, fan_modes[4]);
+						if (ret)
+							return ret;
+						gigabyte->fan_mode = 4;
+					}
+					return 0;
+				case AORUS_FAN_CTRL_MANUAL: // 1 = manual PWM control (fixed mode 5)
+					if (gigabyte->fan_mode != 5) {
+						ret = set_fan_mode(gigabyte, fan_modes[5]);
+						if (ret)
+							return ret;
+						gigabyte->fan_mode = 5;
+					}
+					return 0;
+				case AORUS_FAN_CTRL_AUTO: // 2 = automatic BIOS curve (normal mode 0)
+					if (gigabyte->fan_mode != 0) {
+						ret = set_fan_mode(gigabyte, fan_modes[0]);
+						if (ret)
+							return ret;
+						gigabyte->fan_mode = 0;
+					}
+					return 0;
+				default:
+					return -EINVAL;
+			}
+		default:
+			return -EOPNOTSUPP;
+	}
 }
 
 static const struct hwmon_channel_info *gigabyte_laptop_hwmon_info[] = {
@@ -339,8 +413,10 @@ static const struct hwmon_channel_info *gigabyte_laptop_hwmon_info[] = {
 
 static const struct hwmon_ops gigabyte_laptop_hwmon_ops = {
 	.read = gigabyte_laptop_hwmon_read,
+	.write = gigabyte_laptop_hwmon_write,
 	.is_visible = gigabyte_laptop_hwmon_is_visible,
 };
+
 
 static const struct hwmon_chip_info gigabyte_laptop_chip_info = {
 	.ops = &gigabyte_laptop_hwmon_ops,
