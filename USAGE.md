@@ -124,6 +124,16 @@ Laptops with RTX 3000 series GPUs or newer have three different modes, while old
 echo '1' | sudo tee /sys/devices/platform/aorus_laptop/gpu_boost
 ```
 
+## Aggressive thermal target (added in version 0.1.1)
+
+Limits CPU and GPU power so temperatures stay around ~55°C (mirrors AeroCtl's `SetNvThermalTarget`).
+
+**Node:** `/sys/devices/platform/aorus_laptop/nv_thermal_target`
+
+- `0`: Disabled
+- `1`: Enabled
+
+
 ## USB toggles (added in version 0.1.0)
 
 Aero/AORUS laptops support USB power output when they are asleep (S3) or in hibernation (S4). Newer models have dropped the latter, and will return 0 by default. These toggles are currently read-only.

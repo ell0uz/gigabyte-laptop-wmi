@@ -33,34 +33,35 @@ MODULE_VERSION(GIGABYTE_LAPTOP_VERSION);
 
 /* WMI method arguments */
 // Not supported by Aero 14 W
-#define GPU_QBOOST       0x51
-#define FAN_SILENT_MODE  0x57
-#define POWER_ON_TIME    0x63
-#define CHARGING_MODE    0x64
-#define CHARGING_LIMIT   0x65
+#define GPU_QBOOST        0x51
+#define FAN_SILENT_MODE   0x57
+#define POWER_ON_TIME     0x63
+#define NV_THERMAL_TARGET 0x58
+#define CHARGING_MODE     0x64
+#define CHARGING_LIMIT    0x65
 // Supported by Aero 14 W
-#define FAN_PWM          0x50
-#define FAN_CUSTOM_MODE  0x67
-#define FAN_INDEX_VALUE  0x68
-#define FAN_FIXED_MODE   0x6A
-#define FAN_CUSTOM_SPEED 0x6B
-#define BATT_CYCLE2      0x6D
-#define BATT_CYCLE       0x6E
-#define FAN_AUTO_MODE    0x70
-#define FAN_GAMING_MODE  0x71
-#define USB_SLEEP        0x7A
-#define USB_HIBERNATE    0x7B
-#define WIFI_TOGGLE      0xC2
-#define TOUCHPAD_ENABLED 0xCA
-#define TEMP_CPU         0xE1
-#define TEMP_GPU         0xE2
-#define FAN_CPU_RPM      0xE4
-#define FAN_GPU_RPM      0xE5
-#define FAN_THREE_RPM    0xE8 // 2023 AORUS 17
-#define FAN_FOUR_RPM     0xE9 // 2023 AORUS 17X
-#define LIGHT_SENSOR     0xF7 // WARNING: Behavior changes in VE models
-#define FAN_SILENT_OLD   0xFA // Older Aero and P-series models
-#define LIGHT_SENSOR_NEW 0xFC // Added in VE models, returns as buffer
+#define FAN_PWM           0x50
+#define FAN_CUSTOM_MODE   0x67
+#define FAN_INDEX_VALUE   0x68
+#define FAN_FIXED_MODE    0x6A
+#define FAN_CUSTOM_SPEED  0x6B
+#define BATT_CYCLE2       0x6D
+#define BATT_CYCLE        0x6E
+#define FAN_AUTO_MODE     0x70
+#define FAN_GAMING_MODE   0x71
+#define USB_SLEEP         0x7A
+#define USB_HIBERNATE     0x7B
+#define WIFI_TOGGLE       0xC2
+#define TOUCHPAD_ENABLED  0xCA
+#define TEMP_CPU          0xE1
+#define TEMP_GPU          0xE2
+#define FAN_CPU_RPM       0xE4
+#define FAN_GPU_RPM       0xE5
+#define FAN_THREE_RPM     0xE8 // 2023 AORUS 17
+#define FAN_FOUR_RPM      0xE9 // 2023 AORUS 17X
+#define LIGHT_SENSOR      0xF7 // WARNING: Behavior changes in VE models
+#define FAN_SILENT_OLD    0xFA // Older Aero and P-series models
+#define LIGHT_SENSOR_NEW  0xFC // Added in VE models, returns as buffer
 
 // Adding support (WIP)
 #define CPU_FAN_DUTY     0x46 // Aero 15 VB
@@ -84,6 +85,7 @@ struct gigabyte_laptop_wmi {
 	int charge_mode;
 	int charge_limit;
 	int gpu_boost;
+	int nv_thermal_target;
 	int fan_curve_index;
 
 	u8 fan_silent_method;
@@ -661,6 +663,37 @@ static ssize_t gpu_boost_store(struct device *dev, struct device_attribute *attr
 	return count;
 }
 
+static ssize_t nv_thermal_target_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct gigabyte_laptop_wmi *gigabyte = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%d\n", gigabyte->nv_thermal_target);
+}
+
+static ssize_t nv_thermal_target_store(struct device *dev, struct device_attribute *attr, const char *buf, size_t count)
+{
+	int ret, output;
+	unsigned int mode;
+	struct gigabyte_laptop_wmi *gigabyte;
+
+	ret = kstrtouint(buf, 0, &mode);
+	if (ret)
+		return ret;
+
+	if (mode > 1) {
+		pr_err("Invalid thermal target mode\n");
+		return -EINVAL;
+	}
+
+	ret = gigabyte_laptop_set_devstate(NV_THERMAL_TARGET, mode, &output);
+	if (ret)
+		return ret;
+
+	gigabyte = dev_get_drvdata(dev);
+	gigabyte->nv_thermal_target = mode;
+	return count;
+}
+
 static ssize_t fan_curve_index_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
 	struct gigabyte_laptop_wmi *gigabyte = dev_get_drvdata(dev);
@@ -824,6 +857,7 @@ static DEVICE_ATTR_RO(fan_pwm);
 static DEVICE_ATTR_RW(charge_mode);
 static DEVICE_ATTR_RW(charge_limit);
 static DEVICE_ATTR_RW(gpu_boost);
+static DEVICE_ATTR_RW(nv_thermal_target);
 static DEVICE_ATTR_RW(fan_curve_index);
 static DEVICE_ATTR_RW(fan_curve_data);
 static DEVICE_ATTR_RO(battery_cycle);
@@ -841,6 +875,7 @@ static struct attribute *gigabyte_laptop_attributes[] = {
 	&dev_attr_usb_charge_s3_toggle.attr,
 	&dev_attr_usb_charge_s4_toggle.attr,
 	&dev_attr_gpu_boost.attr,
+	&dev_attr_nv_thermal_target.attr,
 	&dev_attr_fan_curve_index.attr,
 	&dev_attr_fan_curve_data.attr,
 	&dev_attr_battery_cycle.attr,
