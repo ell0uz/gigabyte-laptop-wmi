@@ -4,11 +4,19 @@
 
 ## Where are the nodes?
 
-All available nodes are found at the following path:
+All available platform nodes are found at the following path:
 
 ```text
 /sys/devices/platform/aorus_laptop
 ```
+
+Standard Linux hardware monitoring (`hwmon`) nodes for fan speeds and PWM control are exposed under:
+
+```text
+/sys/class/hwmon/hwmonX/
+```
+
+*(Replace `hwmonX` with the directory whose `name` file reads `aorus_laptop`.)*
 
 You can write to these nodes using `echo` and `tee`. Keep in mind that you must be logged in as `root` or using `sudo` for this.
 
@@ -165,15 +173,50 @@ All VE and newer models (e.g. Aero 16 XE5) return four 8-bit values, while older
 
 **Node:** `/sys/devices/platform/aorus_laptop/light_sensor`
 
-## PWM (added in version 0.2.0)
+## PWM & Fan Control (added in version 0.2.0)
 
 **Disclaimers:**
 
 - Models older than the [Aero 15 X9 Series](https://www.gigabyte.com/Laptop/AERO-15--RTX-20-Series) do not support this.
 - Models older than the [Aero 15 KB Series](https://www.gigabyte.com/Laptop/AERO-15--Intel-10th-Gen) use the same value for all fans.
 
-Aero/AORUS laptops support reading the current PWM for each fan. This should not be confused with the custom fan speed, which returns the PWM for use in custom fan mode.
+Aero/AORUS laptops expose PWM fan control through both the platform sysfs interface and the standard Linux `hwmon` interface, allowing userspace tools such as `fancontrol` and CoolerControl to manage fan speeds natively.
 
-The sysfs and HWMON nodes are read-only, but support for writing to HWMON nodes will be added in the future. The sysfs node will only return the PWM for the CPU fan, while the HWMON nodes have separate channels for CPU and GPU fans.
+### Platform sysfs node (read-only)
+
+The platform sysfs node is read-only and returns the current raw EC PWM value (`0–229`) for the CPU fan:
 
 **Node:** `/sys/devices/platform/aorus_laptop/fan_pwm`
+
+### HWMON nodes (read/write)
+
+The `hwmon` interface provides separate channels for the CPU fan (`pwm1`) and GPU fan (`pwm2` on dual-fan models). All values follow the standard Linux `hwmon` ABI (`0–255`), which the driver automatically scales to and from the embedded controller's `0–229` range.
+
+**Nodes:**
+
+```text
+/sys/class/hwmon/hwmonX/pwm1
+/sys/class/hwmon/hwmonX/pwm1_enable
+/sys/class/hwmon/hwmonX/pwm2
+/sys/class/hwmon/hwmonX/pwm2_enable
+```
+
+#### Control modes (`pwm1_enable` / `pwm2_enable`)
+
+- `0`: Full speed (100% fan duty)
+- `1`: Manual PWM control (fixed fan speed)
+- `2`: Automatic BIOS fan curve
+
+#### Setting fan speeds (`pwm1` / `pwm2`)
+
+Writing a duty value (`0–255`) to `pwm1` or `pwm2` automatically switches the fan controller into manual PWM mode (`1` / fixed fan mode) and applies the scaled duty cycle to the respective fan (`pwm2` routes to `GPU_FAN_DUTY` on dual-fan models).
+
+**Example:** To set the CPU fan to ~50% speed and return it to automatic control later:
+
+```sh
+# Set CPU fan to ~50% (automatically switches pwm1_enable to 1)
+echo '128' | sudo tee /sys/class/hwmon/hwmonX/pwm1
+
+# Restore automatic BIOS fan curve
+echo '2' | sudo tee /sys/class/hwmon/hwmonX/pwm1_enable
+```
