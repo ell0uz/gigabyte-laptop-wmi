@@ -310,9 +310,14 @@ static int gigabyte_laptop_hwmon_read(struct device *dev, enum hwmon_sensor_type
 							return ret < -1 ? ret : -EIO;
 						*val = DIV_ROUND_CLOSEST(output * 255, 229);
 					} else {
+						u8 pwm_cmd;
+
 						if (channel < 0 || (size_t)channel >= ARRAY_SIZE(fan_pwm_channels))
 							return -EOPNOTSUPP;
-						ret = gigabyte_laptop_get_devstate(fan_pwm_channels[channel], &output);
+						pwm_cmd = (gigabyte->dual_fan_speed_enabled && !gigabyte->is_aorus_17x_vf)
+							? fan_pwm_channels[1 - channel]
+							: fan_pwm_channels[channel];
+						ret = gigabyte_laptop_get_devstate(pwm_cmd, &output);
 						if (ret)
 							return ret < -1 ? ret : -EIO;
 						*val = DIV_ROUND_CLOSEST(output * 255, 229);
@@ -364,7 +369,7 @@ static int gigabyte_laptop_hwmon_write(struct device *dev, enum hwmon_sensor_typ
 			// Scale standard hwmon 0-255 range to EC 0-229 range
 			speed = DIV_ROUND_CLOSEST(val * 229, 255);
 
-			if (channel == 1 && gigabyte->dual_fan_speed_enabled && !gigabyte->is_aorus_17x_vf) {
+			if (channel == 0 && gigabyte->dual_fan_speed_enabled && !gigabyte->is_aorus_17x_vf) {
 				ret = gigabyte_laptop_set_devstate(GPU_FAN_DUTY, speed, &output);
 				if (ret)
 					return ret < -1 ? ret : -EIO;
